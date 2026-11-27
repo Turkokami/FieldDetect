@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
-import { auth } from "@clerk/nextjs/server";
+import { getAuthContext } from "@/lib/auth";
+import { escapeHtml } from "@/lib/estimates";
 import { prisma } from "@/lib/prisma";
 import { Resend } from "resend";
 import { z } from "zod";
+
+// Sends a notification from a signed-in staff member. Recipients are limited to the sender's own
+// organization (its customers and users), so the route can't be used to mail strangers.
 
 const resend = process.env.RESEND_API_KEY
   ? new Resend(process.env.RESEND_API_KEY)
@@ -25,14 +29,41 @@ const sendSchema = z.object({
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId } = await auth();
-    if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-    const user = await prisma.user.findUnique({ where: { clerkUserId: userId } });
-    if (!user) return NextResponse.json({ error: "User not found" }, { status: 404 });
+    const ctx = await getAuthContext();
+    if (!ctx) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    if (ctx.user.role === "CUSTOMER" || !ctx.user.isActive) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    const orgId = ctx.organization.id;
 
     const body = await req.json();
     const validated = sendSchema.parse(body);
+
+    if (validated.email) {
+      const email = validated.email.trim();
+      const [customer, member] = await Promise.all([
+        prisma.customer.findFirst({
+          where: { organizationId: orgId, email: { equals: email, mode: "insensitive" } },
+          select: { id: true },
+        }),
+        prisma.user.findFirst({
+          where: { organizationId: orgId, email: { equals: email, mode: "insensitive" } },
+          select: { id: true },
+        }),
+      ]);
+      if (!customer && !member) {
+        return NextResponse.json({ error: "Recipient is not a customer or user in your organization" }, { status: 403 });
+      }
+    }
+    if (validated.recipientId) {
+      const recipient = await prisma.user.findFirst({
+        where: { id: validated.recipientId, organizationId: orgId },
+        select: { id: true },
+      });
+      if (!recipient) {
+        return NextResponse.json({ error: "Recipient is not a user in your organization" }, { status: 403 });
+      }
+    }
 
     const results: { channel: string; success: boolean; error?: string }[] = [];
 
@@ -52,7 +83,7 @@ export async function POST(req: NextRequest) {
               to: toEmail,
               subject: validated.subject,
               html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px">
-                ${validated.body.replace(/\n/g, "<br>")}
+                ${escapeHtml(validated.body).replace(/\n/g, "<br>")}
               </div>`,
             });
             results.push({ channel: "EMAIL", success: true });

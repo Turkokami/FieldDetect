@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { Resend } from "resend";
 import { z } from "zod";
+import { escapeHtml } from "@/lib/estimates";
+import { clientIp } from "@/lib/public-estimate";
+import { rateLimit } from "@/lib/rate-limit";
 
 const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 const FROM = process.env.RESEND_FROM_EMAIL ?? "noreply@fielddetect.com";
@@ -31,8 +34,18 @@ const schema = z.object({
   notes: z.string().optional(),
 });
 
+// Public form: at most 5 booking requests per visitor address per hour.
+const BOOKINGS_PER_HOUR = 5;
+
 export async function POST(req: NextRequest) {
   try {
+    if (!(await rateLimit(`book:${clientIp(req) ?? "unknown"}`, BOOKINGS_PER_HOUR, 60 * 60))) {
+      return NextResponse.json(
+        { error: "Too many booking requests from this connection. Please try again in an hour or call us." },
+        { status: 429 },
+      );
+    }
+
     const body = await req.json();
     const data = schema.parse(body);
 
@@ -107,27 +120,44 @@ export async function POST(req: NextRequest) {
     };
     const serviceLabel = SERVICE_LABELS[data.serviceType] ?? data.serviceType.replace(/_/g, " ");
 
+    // Everything typed into the form is escaped before it goes into email HTML.
+    const e = {
+      orgName: escapeHtml(org.name),
+      orgSlug: escapeHtml(data.orgSlug),
+      firstName: escapeHtml(data.firstName),
+      lastName: escapeHtml(data.lastName),
+      companyName: escapeHtml(data.companyName ?? ""),
+      email: escapeHtml(data.email),
+      phone: escapeHtml(data.phone ?? ""),
+      addressLine1: escapeHtml(data.addressLine1),
+      city: escapeHtml(data.city),
+      state: escapeHtml(data.state),
+      zip: escapeHtml(data.zip),
+      notes: escapeHtml(data.notes ?? ""),
+      serviceLabel: escapeHtml(serviceLabel),
+    };
+
     const adminHtml = `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#1a1a1a">
       <div style="background:linear-gradient(135deg,#0ABAB5,#0D9488);padding:20px 24px;border-radius:10px 10px 0 0">
         <span style="color:#fff;font-size:20px;font-weight:800">🐾 FieldDetect</span>
       </div>
       <div style="background:#fff;padding:28px 24px;border:1px solid #e5e7eb;border-top:none">
         <h2 style="margin:0 0 16px;font-size:19px;color:#111827;font-weight:700">New Booking Request 📋</h2>
-        <p style="color:#374151;margin:0 0 16px">A new service request has been submitted for <strong>${org.name}</strong>.</p>
+        <p style="color:#374151;margin:0 0 16px">A new service request has been submitted for <strong>${e.orgName}</strong>.</p>
         <div style="background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:16px;margin-bottom:20px">
-          <div style="margin-bottom:8px"><strong>${data.firstName} ${data.lastName}</strong>${data.companyName ? ` · ${data.companyName}` : ""}</div>
-          <div style="color:#6b7280;font-size:14px">${data.email}${data.phone ? ` · ${data.phone}` : ""}</div>
-          <div style="color:#6b7280;font-size:14px;margin-top:8px">📍 ${data.addressLine1}, ${data.city}, ${data.state} ${data.zip}</div>
-          <div style="color:#6b7280;font-size:14px;margin-top:4px">🔧 ${serviceLabel}</div>
+          <div style="margin-bottom:8px"><strong>${e.firstName} ${e.lastName}</strong>${data.companyName ? ` · ${e.companyName}` : ""}</div>
+          <div style="color:#6b7280;font-size:14px">${e.email}${data.phone ? ` · ${e.phone}` : ""}</div>
+          <div style="color:#6b7280;font-size:14px;margin-top:8px">📍 ${e.addressLine1}, ${e.city}, ${e.state} ${e.zip}</div>
+          <div style="color:#6b7280;font-size:14px;margin-top:4px">🔧 ${e.serviceLabel}</div>
           ${data.preferredDate ? `<div style="color:#6b7280;font-size:14px;margin-top:4px">🗓 Preferred: ${new Date(data.preferredDate).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })}</div>` : ""}
-          ${data.notes ? `<div style="color:#6b7280;font-size:14px;margin-top:8px;font-style:italic">"${data.notes}"</div>` : ""}
+          ${data.notes ? `<div style="color:#6b7280;font-size:14px;margin-top:8px;font-style:italic">"${e.notes}"</div>` : ""}
         </div>
         <a href="${APP_URL}/scheduling/${result.appointment.id}" style="display:inline-block;background:#0ABAB5;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700;font-size:14px">
           Review Request →
         </a>
       </div>
       <div style="background:#f9fafb;padding:12px 24px;border-radius:0 0 10px 10px;border:1px solid #e5e7eb;border-top:none">
-        <p style="margin:0;font-size:11px;color:#9ca3af">FieldDetect · New booking request via /book/${data.orgSlug}</p>
+        <p style="margin:0;font-size:11px;color:#9ca3af">FieldDetect · New booking request via /book/${e.orgSlug}</p>
       </div>
     </div>`;
 
@@ -147,8 +177,8 @@ export async function POST(req: NextRequest) {
       </div>
       <div style="background:#fff;padding:28px 24px;border:1px solid #e5e7eb;border-top:none">
         <h2 style="margin:0 0 16px;font-size:19px;color:#111827;font-weight:700">We received your request! ✅</h2>
-        <p style="color:#374151;margin:0 0 16px">Hi ${data.firstName}, thanks for reaching out to <strong>${org.name}</strong>!</p>
-        <p style="color:#374151;margin:0 0 16px">We've received your request for a <strong>${serviceLabel}</strong> at ${data.addressLine1}, ${data.city}. Our team will review it and be in touch shortly to confirm your appointment time.</p>
+        <p style="color:#374151;margin:0 0 16px">Hi ${e.firstName}, thanks for reaching out to <strong>${e.orgName}</strong>!</p>
+        <p style="color:#374151;margin:0 0 16px">We've received your request for a <strong>${e.serviceLabel}</strong> at ${e.addressLine1}, ${e.city}. Our team will review it and be in touch shortly to confirm your appointment time.</p>
         <div style="background:#f0fdf9;border:1px solid #a7f3d0;border-radius:8px;padding:14px">
           <div style="font-size:12px;font-weight:600;color:#065f46;margin-bottom:4px">What happens next?</div>
           <ol style="margin:0;padding-left:18px;color:#374151;font-size:13px">
@@ -159,7 +189,7 @@ export async function POST(req: NextRequest) {
         </div>
       </div>
       <div style="background:#f9fafb;padding:12px 24px;border-radius:0 0 10px 10px;border:1px solid #e5e7eb;border-top:none">
-        <p style="margin:0;font-size:11px;color:#9ca3af">FieldDetect · K9 Inspection Services · ${org.name}</p>
+        <p style="margin:0;font-size:11px;color:#9ca3af">FieldDetect · K9 Inspection Services · ${e.orgName}</p>
       </div>
     </div>`;
 
